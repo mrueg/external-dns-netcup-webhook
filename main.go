@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/common/promslog/flag"
 	"github.com/prometheus/common/version"
 	"github.com/prometheus/exporter-toolkit/web"
+	"sigs.k8s.io/external-dns/provider"
 	webhook "sigs.k8s.io/external-dns/provider/webhook/api"
 )
 
@@ -31,9 +32,10 @@ var (
 
 	domainFilter = kingpin.Flag("domain-filter", "Limit possible target zones by a domain suffix; specify multiple times for multiple domains").Required().Envar("NETCUP_DOMAIN_FILTER").Strings()
 	dryRun       = kingpin.Flag("dry-run", "Run without connecting to Netcup's CCP API").Default("false").Envar("NETCUP_DRY_RUN").Bool()
-	customerID   = kingpin.Flag("netcup-customer-id", "The Netcup customer id").Required().Envar("NETCUP_CUSTOMER_ID").Int()
-	apiKey       = kingpin.Flag("netcup-api-key", "The api key to connect to Netcup's CCP API").Required().Envar("NETCUP_API_KEY").String()
-	apiPassword  = kingpin.Flag("netcup-api-password", "The api password to connect to Netcup's CCP API").Required().Envar("NETCUP_API_PASSWORD").String()
+	customerID   = kingpin.Flag("netcup-customer-id", "The Netcup customer id (CCP API)").Envar("NETCUP_CUSTOMER_ID").Int()
+	apiKey       = kingpin.Flag("netcup-api-key", "The api key to connect to Netcup's CCP API").Envar("NETCUP_API_KEY").String()
+	apiPassword  = kingpin.Flag("netcup-api-password", "The api password to connect to Netcup's CCP API").Envar("NETCUP_API_PASSWORD").String()
+	apiToken     = kingpin.Flag("netcup-api-token", "The api token to connect to Netcup's REST API. If set, the REST API is used instead of the CCP API").Envar("NETCUP_API_TOKEN").String()
 )
 
 func main() {
@@ -45,7 +47,7 @@ func main() {
 
 	var logger = promslog.New(promslogConfig)
 	logger.Info("starting external-dns Netcup webhook plugin", "version", version.Version, "revision", version.Revision)
-	logger.Debug("configuration", "customer-id", strconv.Itoa(*customerID), "api-key", strings.Repeat("*", len(*apiKey)), "api-password", strings.Repeat("*", len(*apiPassword)))
+	logger.Debug("configuration", "customer-id", strconv.Itoa(*customerID), "api-key", strings.Repeat("*", len(*apiKey)), "api-password", strings.Repeat("*", len(*apiPassword)), "api-token", strings.Repeat("*", len(*apiToken)))
 
 	prometheus.DefaultRegisterer.MustRegister(cversion.NewCollector("external_dns_netcup"))
 
@@ -157,7 +159,18 @@ func buildWebhookServer(logger *slog.Logger) (*http.ServeMux, error) {
 	var recordsPath = "/records"
 	var adjustEndpointsPath = "/adjustendpoints"
 
-	ncProvider, err := netcup.NewNetcupProvider(domainFilter, *customerID, *apiKey, *apiPassword, *dryRun, logger)
+	var ncProvider provider.Provider
+	var err error
+	if *apiToken != "" {
+		if *customerID != 0 || *apiKey != "" || *apiPassword != "" {
+			logger.Warn("netcup API token is set, ignoring the CCP API credentials")
+		}
+		logger.Info("using netcup REST API")
+		ncProvider, err = netcup.NewNetcupRestProvider(domainFilter, *apiToken, *dryRun, logger)
+	} else {
+		logger.Info("using netcup CCP API")
+		ncProvider, err = netcup.NewNetcupProvider(domainFilter, *customerID, *apiKey, *apiPassword, *dryRun, logger)
+	}
 	if err != nil {
 		return nil, err
 	}
