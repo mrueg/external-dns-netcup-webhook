@@ -901,6 +901,11 @@ func testEndpointZoneName(t *testing.T) {
 			expected: "",
 		},
 		{
+			name:     "no match on partial label",
+			endpoint: "app.myexample.com",
+			expected: "",
+		},
+		{
 			name:     "IDN unicode match",
 			endpoint: "app.münchen.de",
 			expected: "münchen.de",

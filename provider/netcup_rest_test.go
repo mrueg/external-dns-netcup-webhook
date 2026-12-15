@@ -17,14 +17,18 @@ type fakeRestClient struct {
 	domains    map[string]rest.Domain
 	records    map[int][]rest.Record
 	meta       *rest.Meta
+	listErr    error
 	applyErr   error
+	lookups    int
 	revisions  int
 	deleted    []string
 	committed  []string
 	changeSets []rest.ChangeSet
+	recDeletes []string
 }
 
 func (f *fakeRestClient) GetDomains(_ context.Context, fqdn string) ([]rest.Domain, error) {
+	f.lookups++
 	d, ok := f.domains[fqdn]
 	if !ok {
 		return nil, &rest.APIError{Errors: []rest.Message{{Code: rest.CodeResourceDoesNotExist}}}
@@ -48,7 +52,15 @@ func (f *fakeRestClient) CommitRevision(_ context.Context, _ int, revisionId str
 }
 
 func (f *fakeRestClient) ListRecords(_ context.Context, domainId int, _ string) ([]rest.Record, *rest.Meta, error) {
+	if f.listErr != nil {
+		return nil, nil, f.listErr
+	}
 	return f.records[domainId], f.meta, nil
+}
+
+func (f *fakeRestClient) DeleteRecord(_ context.Context, _ int, _ string, recordId string) error {
+	f.recDeletes = append(f.recDeletes, recordId)
+	return nil
 }
 
 func (f *fakeRestClient) ApplyRevisionChangeSet(_ context.Context, _ int, revisionId string, changes rest.ChangeSet) (*rest.Revision, error) {
@@ -130,11 +142,30 @@ func TestNetcupRestRecordsErrors(t *testing.T) {
 		_, err := newFakeRestProvider(exampleRestClient(), "other.org").Records(context.Background())
 		assert.Error(t, err)
 	})
+	t.Run("domain mismatch", func(t *testing.T) {
+		client := exampleRestClient()
+		client.domains["k8s.example.com"] = rest.Domain{Id: 1, Fqdn: "example.com", IsDnsManaged: true}
+		_, err := newFakeRestProvider(client, "k8s.example.com").Records(context.Background())
+		assert.ErrorContains(t, err, "not a domain of this netcup account")
+	})
+	t.Run("records not found", func(t *testing.T) {
+		client := exampleRestClient()
+		client.listErr = &rest.APIError{Errors: []rest.Message{{Code: rest.CodeResourceDoesNotExist}}}
+		_, err := newFakeRestProvider(client, "example.com").Records(context.Background())
+		assert.Error(t, err)
+		assert.Equal(t, []string{"rev"}, client.deleted)
+	})
+	t.Run("paginated without last page", func(t *testing.T) {
+		client := exampleRestClient()
+		client.meta = &rest.Meta{Pagination: &rest.Pagination{Page: 1, NextPage: 2, TotalEntries: 150}}
+		_, err := newFakeRestProvider(client, "example.com").Records(context.Background())
+		assert.ErrorContains(t, err, "paginated")
+	})
 	t.Run("paginated records", func(t *testing.T) {
 		client := exampleRestClient()
 		client.meta = &rest.Meta{Pagination: &rest.Pagination{Page: 1, LastPage: 2}}
 		_, err := newFakeRestProvider(client, "example.com").Records(context.Background())
-		assert.ErrorContains(t, err, "pages")
+		assert.ErrorContains(t, err, "paginated")
 		assert.Equal(t, []string{"rev"}, client.deleted)
 	})
 }
@@ -174,21 +205,16 @@ func TestNetcupRestApplyChanges(t *testing.T) {
 
 	require.NoError(t, p.ApplyChanges(context.Background(), changes))
 
+	// Existing records are deleted by identifier; unknown ones are skipped.
+	assert.ElementsMatch(t, []string{"a1", "a2", "mx", "t"}, client.recDeletes)
 	require.Len(t, client.changeSets, 1)
 	cs := client.changeSets[0]
-	assert.False(t, cs.AutoCommit)
+	assert.Empty(t, cs.Delete)
 	assert.ElementsMatch(t, []rest.RecordInput{
 		{Name: "new", Type: rest.RecordTypeCNAME, Rdata: "target.example.org.", Ttl: DefaultRestTTL},
 		{Name: "new", Type: rest.RecordTypeTXT, Rdata: "heritage=external-dns,external-dns/owner=default", Ttl: 120},
 		{Name: "www", Type: rest.RecordTypeA, Rdata: "192.0.2.3", Ttl: 300},
 	}, cs.Create)
-	// Deletes carry the existing records verbatim; unknown records are skipped.
-	assert.ElementsMatch(t, []rest.RecordInput{
-		{Name: "www", Type: rest.RecordTypeA, Rdata: "192.0.2.1", Ttl: 300},
-		{Name: "www", Type: rest.RecordTypeA, Rdata: "192.0.2.2", Ttl: 300},
-		{Name: "@", Type: rest.RecordTypeMX, Rdata: "10 mail.example.com.", Ttl: 3600},
-		{Name: "www", Type: rest.RecordTypeTXT, Rdata: "\"heritage=external-dns\"", Ttl: DefaultRestTTL},
-	}, cs.Delete)
 
 	assert.Equal(t, []string{"rev"}, client.committed)
 	assert.Empty(t, client.deleted, "committed revision must not be discarded")
@@ -204,6 +230,60 @@ func TestNetcupRestApplyChangesNoEffectiveChange(t *testing.T) {
 	assert.Empty(t, client.changeSets)
 	assert.Empty(t, client.committed)
 	assert.Equal(t, []string{"rev"}, client.deleted)
+}
+
+func TestNetcupRestApplyChangesDropsUnchanged(t *testing.T) {
+	client := exampleRestClient()
+	p := newFakeRestProvider(client, "example.com")
+
+	// external-dns sends the registry TXT record unchanged in both UpdateOld
+	// and UpdateNew; it must be neither deleted nor created.
+	changes := &plan.Changes{
+		UpdateOld: []*endpoint.Endpoint{
+			endpoint.NewEndpointWithTTL("www.example.com", "A", 300, "192.0.2.1"),
+			endpoint.NewEndpointWithTTL("alias.example.com", "CNAME", 3600, "www.example.com"),
+		},
+		UpdateNew: []*endpoint.Endpoint{
+			endpoint.NewEndpointWithTTL("www.example.com", "A", 300, "192.0.2.4"),
+			endpoint.NewEndpointWithTTL("alias.example.com", "CNAME", 3600, "www.example.com"),
+		},
+	}
+	require.NoError(t, p.ApplyChanges(context.Background(), changes))
+	assert.Equal(t, []string{"a1"}, client.recDeletes)
+	require.Len(t, client.changeSets, 1)
+	assert.Equal(t, []rest.RecordInput{{Name: "www", Type: rest.RecordTypeA, Rdata: "192.0.2.4", Ttl: 300}}, client.changeSets[0].Create)
+}
+
+func TestNetcupRestApplyChangesSkipsUnsupported(t *testing.T) {
+	client := exampleRestClient()
+	p := newFakeRestProvider(client, "example.com")
+
+	changes := &plan.Changes{Create: []*endpoint.Endpoint{
+		endpoint.NewEndpoint("a.example.com", "NAPTR", "100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:info@example.com!\" ."),
+		endpoint.NewEndpoint("a.example.com", "A", "192.0.2.1"),
+	}}
+	require.NoError(t, p.ApplyChanges(context.Background(), changes))
+	require.Len(t, client.changeSets, 1)
+	assert.Equal(t, []rest.RecordInput{{Name: "a", Type: rest.RecordTypeA, Rdata: "192.0.2.1", Ttl: DefaultRestTTL}}, client.changeSets[0].Create)
+}
+
+func TestNetcupRestApplyChangesIgnoresOtherDomains(t *testing.T) {
+	client := exampleRestClient()
+	p := newFakeRestProvider(client, "example.com")
+
+	changes := &plan.Changes{Create: []*endpoint.Endpoint{endpoint.NewEndpoint("app.myexample.com", "A", "192.0.2.1")}}
+	require.NoError(t, p.ApplyChanges(context.Background(), changes))
+	assert.Zero(t, client.revisions)
+}
+
+func TestNetcupRestDomainCache(t *testing.T) {
+	client := exampleRestClient()
+	p := newFakeRestProvider(client, "example.com")
+	for range 3 {
+		_, err := p.Records(context.Background())
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 1, client.lookups)
 }
 
 func TestNetcupRestApplyChangesSkipsZonesWithoutChanges(t *testing.T) {
@@ -237,15 +317,24 @@ func TestNetcupRestApplyChangesDryRun(t *testing.T) {
 }
 
 func TestRestRecordName(t *testing.T) {
-	assert.Equal(t, "@", restRecordName("example.com", "example.com"))
-	assert.Equal(t, "@", restRecordName("example.com.", "example.com"))
-	assert.Equal(t, "www", restRecordName("www.example.com", "example.com"))
-	assert.Equal(t, "a.b", restRecordName("a.b.example.com", "example.com"))
-	assert.Equal(t, "*", restRecordName("*.example.com", "example.com"))
-	assert.Equal(t, "_acme-challenge.www", restRecordName("_acme-challenge.www.example.com", "example.com"))
-	assert.Equal(t, "www", restRecordName("www.müller.de", "müller.de"))
-	assert.Equal(t, "www", restRecordName("www.xn--mller-kva.de", "müller.de"))
-	assert.Equal(t, "xn--bcher-kva", restRecordName("bücher.müller.de", "xn--mller-kva.de"))
+	tests := []struct{ dnsName, zone, want string }{
+		{"example.com", "example.com", "@"},
+		{"example.com.", "example.com", "@"},
+		{"www.example.com", "example.com", "www"},
+		{"a.b.example.com", "example.com", "a.b"},
+		{"*.example.com", "example.com", "*"},
+		{"_acme-challenge.www.example.com", "example.com", "_acme-challenge.www"},
+		{"www.müller.de", "müller.de", "www"},
+		{"www.xn--mller-kva.de", "müller.de", "www"},
+		{"bücher.müller.de", "xn--mller-kva.de", "xn--bcher-kva"},
+	}
+	for _, tt := range tests {
+		name, ok := restRecordName(tt.dnsName, tt.zone)
+		assert.True(t, ok, tt.dnsName)
+		assert.Equal(t, tt.want, name, tt.dnsName)
+	}
+	_, ok := restRecordName("app.myexample.com", "example.com")
+	assert.False(t, ok)
 }
 
 func TestRestRdataRoundTrip(t *testing.T) {
@@ -259,7 +348,8 @@ func TestRestRdataRoundTrip(t *testing.T) {
 		{rest.RecordTypeCNAME, "www.example.com", "www.example.com."},
 		{rest.RecordTypeNS, "ns1.example.com", "ns1.example.com."},
 		{rest.RecordTypeMX, "10 mail.example.com", "10 mail.example.com."},
-		{rest.RecordTypeSRV, "10 5 443 svc.example.com", "10 5 443 svc.example.com."},
+		{rest.RecordTypeMX, "0 .", "0 ."},
+		{rest.RecordTypeSRV, "10 5 443 svc.example.com.", "10 5 443 svc.example.com."},
 		{rest.RecordTypeTXT, "v=spf1 -all", "v=spf1 -all"},
 		{rest.RecordTypeCAA, "0 issue \"letsencrypt.org\"", "0 issue \"letsencrypt.org\""},
 	}
@@ -271,6 +361,7 @@ func TestRestRdataRoundTrip(t *testing.T) {
 	}
 	// Already qualified and quoted inputs are normalized too.
 	assert.Equal(t, "www.example.com.", restRdata(rest.RecordTypeCNAME, "www.example.com."))
+	assert.Equal(t, "10 5 443 svc.example.com.", restRdata(rest.RecordTypeSRV, "10 5 443 svc.example.com"))
 	assert.Equal(t, "text", restRdata(rest.RecordTypeTXT, "\"text\""))
 	assert.Equal(t, "text", restTarget(rest.RecordTypeTXT, "\"text\""))
 }
