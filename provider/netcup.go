@@ -404,12 +404,18 @@ func endpointZoneName(endpoint *endpoint.Endpoint, zones []string) (zone string)
 			zonePuny = zoneName
 		}
 
-		if (strings.HasSuffix(endpoint.DNSName, zoneName) || strings.HasSuffix(epPuny, zonePuny)) && len(zonePuny) > len(matchZonePuny) {
+		if (inZone(endpoint.DNSName, zoneName) || inZone(epPuny, zonePuny)) && len(zonePuny) > len(matchZonePuny) {
 			matchZoneName = zoneName
 			matchZonePuny = zonePuny
 		}
 	}
 	return matchZoneName
+}
+
+// inZone reports whether name is the zone itself or lies below it, matching on
+// label boundaries so that app.myexample.com is not in example.com.
+func inZone(name string, zone string) bool {
+	return name == zone || strings.HasSuffix(name, "."+zone)
 }
 
 // ensureLogin makes sure that we are logged in to Netcup API.
