@@ -254,17 +254,14 @@ func TestNetcupRestApplyChangesDropsUnchanged(t *testing.T) {
 	assert.Equal(t, []rest.RecordInput{{Name: "www", Type: rest.RecordTypeA, Rdata: "192.0.2.4", Ttl: 300}}, client.changeSets[0].Create)
 }
 
-func TestNetcupRestApplyChangesSkipsUnsupported(t *testing.T) {
-	client := exampleRestClient()
-	p := newFakeRestProvider(client, "example.com")
+func TestNetcupRestAdjustEndpoints(t *testing.T) {
+	p := newFakeRestProvider(exampleRestClient(), "example.com")
+	naptr := endpoint.NewEndpoint("a.example.com", "NAPTR", "100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:info@example.com!\" .")
+	a := endpoint.NewEndpoint("a.example.com", "A", "192.0.2.1")
 
-	changes := &plan.Changes{Create: []*endpoint.Endpoint{
-		endpoint.NewEndpoint("a.example.com", "NAPTR", "100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:info@example.com!\" ."),
-		endpoint.NewEndpoint("a.example.com", "A", "192.0.2.1"),
-	}}
-	require.NoError(t, p.ApplyChanges(context.Background(), changes))
-	require.Len(t, client.changeSets, 1)
-	assert.Equal(t, []rest.RecordInput{{Name: "a", Type: rest.RecordTypeA, Rdata: "192.0.2.1", Ttl: DefaultRestTTL}}, client.changeSets[0].Create)
+	adjusted, err := p.AdjustEndpoints([]*endpoint.Endpoint{naptr, a})
+	require.NoError(t, err)
+	assert.Equal(t, []*endpoint.Endpoint{a}, adjusted)
 }
 
 func TestNetcupRestApplyChangesIgnoresOtherDomains(t *testing.T) {
@@ -324,17 +321,13 @@ func TestRestRecordName(t *testing.T) {
 		{"a.b.example.com", "example.com", "a.b"},
 		{"*.example.com", "example.com", "*"},
 		{"_acme-challenge.www.example.com", "example.com", "_acme-challenge.www"},
-		{"www.müller.de", "müller.de", "www"},
-		{"www.xn--mller-kva.de", "müller.de", "www"},
+		{"www.müller.de", "xn--mller-kva.de", "www"},
+		{"www.xn--mller-kva.de", "xn--mller-kva.de", "www"},
 		{"bücher.müller.de", "xn--mller-kva.de", "xn--bcher-kva"},
 	}
 	for _, tt := range tests {
-		name, ok := restRecordName(tt.dnsName, tt.zone)
-		assert.True(t, ok, tt.dnsName)
-		assert.Equal(t, tt.want, name, tt.dnsName)
+		assert.Equal(t, tt.want, restRecordName(tt.dnsName, tt.zone), tt.dnsName)
 	}
-	_, ok := restRecordName("app.myexample.com", "example.com")
-	assert.False(t, ok)
 }
 
 func TestRestRdataRoundTrip(t *testing.T) {
