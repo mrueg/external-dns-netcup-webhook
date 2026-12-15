@@ -1,9 +1,11 @@
 package netcup
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -111,9 +113,21 @@ func (p *NetcupRestProvider) Records(ctx context.Context) ([]*endpoint.Endpoint,
 	}
 
 	for _, ep := range endpoints {
-		p.logger.Debug("endpoints collected", "endpoints", ep.String())
+		p.logger.Debug("endpoints collected", "endpoints", ep)
 	}
 	return endpoints, nil
+}
+
+// AdjustEndpoints drops endpoints of record types the netcup REST API does not
+// accept, so they are never planned and cannot make a zone's changes fail.
+func (p *NetcupRestProvider) AdjustEndpoints(endpoints []*endpoint.Endpoint) ([]*endpoint.Endpoint, error) {
+	return slices.DeleteFunc(endpoints, func(ep *endpoint.Endpoint) bool {
+		if slices.Contains(restRecordTypes, rest.RecordType(ep.RecordType)) {
+			return false
+		}
+		p.logger.Warn("ignoring record type not supported by the netcup REST API", "name", ep.DNSName, "type", ep.RecordType)
+		return true
+	}), nil
 }
 
 // ApplyChanges applies a given set of changes in a given zone.
@@ -136,16 +150,12 @@ func (p *NetcupRestProvider) ApplyChanges(ctx context.Context, changes *plan.Cha
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	zoneNames := make([]string, 0, len(perZoneChanges))
-	for z, c := range perZoneChanges {
-		if c.HasChanges() {
-			zoneNames = append(zoneNames, z)
+	for _, zoneName := range slices.Sorted(maps.Keys(perZoneChanges)) {
+		c := perZoneChanges[zoneName]
+		if !c.HasChanges() {
+			continue
 		}
-	}
-	slices.Sort(zoneNames)
-
-	for _, zoneName := range zoneNames {
-		if err := p.applyZone(ctx, zoneName, perZoneChanges[zoneName]); err != nil {
+		if err := p.applyZone(ctx, zoneName, c); err != nil {
 			return err
 		}
 	}
@@ -154,7 +164,7 @@ func (p *NetcupRestProvider) ApplyChanges(ctx context.Context, changes *plan.Cha
 	return nil
 }
 
-// applyZone applies the changes of one zone in a draft revision and commits it.
+// applyZone applies the changes of one zone, given by its punycode name, in a draft revision and commits it.
 // Deletes run first, by record identifier, then all creates in one change set.
 func (p *NetcupRestProvider) applyZone(ctx context.Context, zoneName string, c *plan.Changes) error {
 	domain, err := p.domain(ctx, zoneName)
@@ -173,7 +183,7 @@ func (p *NetcupRestProvider) applyZone(ctx context.Context, zoneName string, c *
 	}()
 
 	deletes := matchRestRecords(recs, slices.Concat(c.UpdateOld, c.Delete), zoneName)
-	creates := p.endpointsToRestRecords(slices.Concat(c.Create, c.UpdateNew), zoneName)
+	creates := endpointsToRestRecords(slices.Concat(c.Create, c.UpdateNew), zoneName)
 	deletes, creates = dropUnchanged(deletes, creates)
 	if len(deletes) == 0 && len(creates) == 0 {
 		p.logger.Debug("no effective changes for zone", "zone", zoneName)
@@ -296,36 +306,18 @@ func (p *NetcupRestProvider) restRecordsToEndpoints(recs []rest.Record, zone str
 		ep.Targets = append(ep.Targets, restTarget(rec.Type, rec.Rdata))
 	}
 
-	keys := make([]key, 0, len(groups))
-	for k := range groups {
-		keys = append(keys, k)
-	}
-	slices.SortFunc(keys, func(a, b key) int {
-		return strings.Compare(a.recordType+":"+a.name, b.recordType+":"+b.name)
+	endpoints := slices.SortedFunc(maps.Values(groups), func(a, b *endpoint.Endpoint) int {
+		return cmp.Or(strings.Compare(a.RecordType, b.RecordType), strings.Compare(a.DNSName, b.DNSName))
 	})
-	endpoints := make([]*endpoint.Endpoint, 0, len(keys))
-	for _, k := range keys {
-		endpoints = append(endpoints, groups[k])
-	}
 	return endpoints
 }
 
-// endpointsToRestRecords converts endpoints into records to create. Endpoints
-// outside the zone or of a type the REST API does not accept are skipped, so
-// they cannot make the whole change set fail.
-func (p *NetcupRestProvider) endpointsToRestRecords(endpoints []*endpoint.Endpoint, zone string) []rest.RecordInput {
+// endpointsToRestRecords converts endpoints into records to create.
+func endpointsToRestRecords(endpoints []*endpoint.Endpoint, zone string) []rest.RecordInput {
 	records := make([]rest.RecordInput, 0)
 	for _, ep := range endpoints {
 		recordType := rest.RecordType(ep.RecordType)
-		if !slices.Contains(restRecordTypes, recordType) {
-			p.logger.Warn("skipping record type not supported by the netcup REST API", "name", ep.DNSName, "type", ep.RecordType)
-			continue
-		}
-		name, ok := restRecordName(ep.DNSName, zone)
-		if !ok {
-			p.logger.Warn("skipping record outside of zone", "name", ep.DNSName, "zone", zone)
-			continue
-		}
+		name := restRecordName(ep.DNSName, zone)
 		ttl := DefaultRestTTL
 		if ep.RecordTTL.IsConfigured() {
 			ttl = int(ep.RecordTTL)
@@ -343,10 +335,7 @@ func matchRestRecords(recs []rest.Record, endpoints []*endpoint.Endpoint, zone s
 	used := make([]bool, len(recs))
 	matched := make([]rest.Record, 0)
 	for _, ep := range endpoints {
-		name, ok := restRecordName(ep.DNSName, zone)
-		if !ok {
-			continue
-		}
+		name := restRecordName(ep.DNSName, zone)
 		for _, target := range ep.Targets {
 			for i, rec := range recs {
 				if used[i] || rec.Immutable || rec.Name != name || string(rec.Type) != ep.RecordType ||
@@ -380,21 +369,18 @@ func dropUnchanged(deletes []rest.Record, creates []rest.RecordInput) ([]rest.Re
 	return keptDeletes, creates
 }
 
-// restRecordName returns the punycode record name relative to the zone, or "@"
-// for the zone apex. It reports false if the name does not lie in the zone.
-func restRecordName(dnsName string, zone string) (string, bool) {
+// restRecordName returns the punycode record name relative to the punycode
+// zone, or "@" for the zone apex. changesPerZone has already matched dnsName
+// to the zone.
+func restRecordName(dnsName string, punycodeZone string) string {
 	name, err := toPunycode(strings.TrimSuffix(dnsName, "."))
 	if err != nil {
 		name = dnsName
 	}
-	punycodeZone, err := toPunycode(zone)
-	if err != nil {
-		punycodeZone = zone
-	}
 	if name == punycodeZone {
-		return "@", true
+		return "@"
 	}
-	return strings.CutSuffix(name, "."+punycodeZone)
+	return strings.TrimSuffix(name, "."+punycodeZone)
 }
 
 // restTarget converts record data from the REST API into an external-dns
@@ -420,8 +406,8 @@ func restRdata(recordType rest.RecordType, target string) string {
 		return strings.Trim(target, "\"")
 	case rest.RecordTypeCNAME, rest.RecordTypeNS, rest.RecordTypeMX, rest.RecordTypeSRV:
 		target = strings.TrimSpace(target)
-		if target != "" && !strings.HasSuffix(target, ".") {
-			target += "."
+		if target != "" {
+			target = provider.EnsureTrailingDot(target)
 		}
 	}
 	return target
