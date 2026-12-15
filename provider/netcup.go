@@ -165,48 +165,10 @@ func (p *NetcupProvider) ApplyChanges(ctx context.Context, changes *plan.Changes
 		}
 		defer p.session.Logout() //nolint:errcheck
 	}
-	perZoneChanges := map[string]*plan.Changes{}
-
-	for _, zoneName := range p.domainFilter.Filters {
-		punycodeZone, err := toPunycode(zoneName)
-		if err != nil {
-			return fmt.Errorf("failed to convert zone name '%s' to punycode: %w", zoneName, err)
-		}
-		p.logger.Debug("zone detected", "zone", punycodeZone)
-		perZoneChanges[punycodeZone] = &plan.Changes{}
+	perZoneChanges, err := changesPerZone(changes, p.domainFilter.Filters, p.logger)
+	if err != nil {
+		return err
 	}
-
-	processChanges := func(changeType string, endpoints []*endpoint.Endpoint) {
-		for _, ep := range endpoints {
-			zoneName := endpointZoneName(ep, p.domainFilter.Filters)
-			if zoneName == "" {
-				p.logger.Debug("ignoring change since it did not match any zone", "type", changeType, "endpoint", ep)
-				continue
-			}
-			punycodeZone, err := toPunycode(zoneName)
-			if err != nil {
-				p.logger.Error("failed to convert zone name to punycode", "zone", zoneName, "error", err)
-				continue
-			}
-			p.logger.Debug("planning", "type", changeType, "endpoint", ep, "zone", punycodeZone)
-
-			switch changeType {
-			case "create":
-				perZoneChanges[punycodeZone].Create = append(perZoneChanges[punycodeZone].Create, ep)
-			case "updateOld":
-				perZoneChanges[punycodeZone].UpdateOld = append(perZoneChanges[punycodeZone].UpdateOld, ep)
-			case "updateNew":
-				perZoneChanges[punycodeZone].UpdateNew = append(perZoneChanges[punycodeZone].UpdateNew, ep)
-			case "delete":
-				perZoneChanges[punycodeZone].Delete = append(perZoneChanges[punycodeZone].Delete, ep)
-			}
-		}
-	}
-
-	processChanges("create", changes.Create)
-	processChanges("updateOld", changes.UpdateOld)
-	processChanges("updateNew", changes.UpdateNew)
-	processChanges("delete", changes.Delete)
 
 	if p.dryRun {
 		p.logger.Info("dry run - not applying changes")
@@ -262,6 +224,55 @@ func (p *NetcupProvider) ApplyChanges(ctx context.Context, changes *plan.Changes
 	p.logger.Debug("update completed")
 
 	return nil
+}
+
+// changesPerZone splits changes by the zone of each endpoint, keyed by the
+// punycode zone name. Every zone gets an entry, even if it has no changes.
+func changesPerZone(changes *plan.Changes, zones []string, logger *slog.Logger) (map[string]*plan.Changes, error) {
+	perZoneChanges := map[string]*plan.Changes{}
+
+	for _, zoneName := range zones {
+		punycodeZone, err := toPunycode(zoneName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert zone name '%s' to punycode: %w", zoneName, err)
+		}
+		logger.Debug("zone detected", "zone", punycodeZone)
+		perZoneChanges[punycodeZone] = &plan.Changes{}
+	}
+
+	processChanges := func(changeType string, endpoints []*endpoint.Endpoint) {
+		for _, ep := range endpoints {
+			zoneName := endpointZoneName(ep, zones)
+			if zoneName == "" {
+				logger.Debug("ignoring change since it did not match any zone", "type", changeType, "endpoint", ep)
+				continue
+			}
+			punycodeZone, err := toPunycode(zoneName)
+			if err != nil {
+				logger.Error("failed to convert zone name to punycode", "zone", zoneName, "error", err)
+				continue
+			}
+			logger.Debug("planning", "type", changeType, "endpoint", ep, "zone", punycodeZone)
+
+			switch changeType {
+			case "create":
+				perZoneChanges[punycodeZone].Create = append(perZoneChanges[punycodeZone].Create, ep)
+			case "updateOld":
+				perZoneChanges[punycodeZone].UpdateOld = append(perZoneChanges[punycodeZone].UpdateOld, ep)
+			case "updateNew":
+				perZoneChanges[punycodeZone].UpdateNew = append(perZoneChanges[punycodeZone].UpdateNew, ep)
+			case "delete":
+				perZoneChanges[punycodeZone].Delete = append(perZoneChanges[punycodeZone].Delete, ep)
+			}
+		}
+	}
+
+	processChanges("create", changes.Create)
+	processChanges("updateOld", changes.UpdateOld)
+	processChanges("updateNew", changes.UpdateNew)
+	processChanges("delete", changes.Delete)
+
+	return perZoneChanges, nil
 }
 
 // convertToNetcupRecord transforms a list of endpoints into a list of Netcup DNS Records

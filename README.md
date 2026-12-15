@@ -23,6 +23,29 @@ To create the API token secret you can run `kubectl create secret generic netcup
 
 To create the API password secret you can run `kubectl create secret generic netcup-api-password --from-literal=NETCUP_API_PASSWORD=<replace-with-your-access-token>`.
 
+### Using the netcup REST API (opt-in)
+
+Instead of the CCP API, the provider can use netcup's newer REST API (`https://api.netcup.com/v1`). It is selected by setting an API token with `--netcup-api-token` or the `NETCUP_API_TOKEN` environment variable; the customer id, API key and API password are then not needed and are ignored.
+
+Compared to the CCP API, the REST API:
+
+- applies all changes to a zone in one atomic step (a zone revision that is committed at once), so a failed sync does not leave a zone half-updated,
+- honours per-record TTLs, set with the `external-dns.alpha.kubernetes.io/ttl` annotation. Records without one are created with a TTL of 3600,
+- supports more record types, such as CAA, TLSA and SSHFP.
+
+Only domains whose DNS netcup has already moved to the new backend can be managed this way. For others, the provider fails with an error saying so; keep using the CCP credentials for them.
+
+To create the API token secret you can run `kubectl create secret generic netcup-api-token --from-literal=NETCUP_API_TOKEN=<replace-with-your-api-token>`, and pass it to the webhook container instead of `NETCUP_API_KEY`, `NETCUP_API_PASSWORD` and `--netcup-customer-id`:
+
+```yaml
+        env:
+        - name: NETCUP_API_TOKEN
+          valueFrom:
+            secretKeyRef:
+              key: NETCUP_API_TOKEN
+              name: netcup-api-token
+```
+
 ### Deploy external-dns
 
 Connect your `kubectl` client to the cluster you want to test external-dns with.
